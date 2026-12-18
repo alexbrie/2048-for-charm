@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>2048 for Muse Charm</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #000; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #f5f0e8; user-select: none; -webkit-user-select: none; touch-action: none;
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 54px;
+  }
+  #scores {
+    width: 344px; max-width: calc(100vw - 104px);
+    display: flex; justify-content: space-between; margin-bottom: 8px;
+  }
+  .score-box { text-align: left; }
+  .score-box.right { text-align: right; }
+  .score-label { font-size: 13px; font-weight: 700; letter-spacing: 2px; color: #9a8f7d; text-transform: uppercase; }
+  .score-value { font-size: 28px; font-weight: 800; line-height: 1.05; }
+  #board {
+    position: relative; width: 344px; height: 344px;
+    max-width: calc(100vw - 104px); max-height: calc(100vw - 104px);
+    background: #1c1814; border-radius: 18px;
+  }
+  .cell {
+    position: absolute; width: 23.5%; height: 23.5%;
+    background: #2a241d; border-radius: 12px;
+  }
+  .tile {
+    position: absolute; width: 23.5%; height: 23.5%;
+    border-radius: 12px; display: flex; align-items: center; justify-content: center;
+    font-weight: 800; will-change: transform;
+    transition: transform 90ms cubic-bezier(0.16, 0.84, 0.3, 1);
+  }
+  .tile span { pointer-events: none; }
+  @keyframes pop { 0% { scale: 1; } 50% { scale: 1.16; } 100% { scale: 1; } }
+  @keyframes spawn { from { scale: 0.4; opacity: 0; } to { scale: 1; opacity: 1; } }
+  .tile.merged { animation: pop 100ms ease-out; z-index: 3; }
+  .tile.spawned { animation: spawn 90ms ease-out; }
+  @media (prefers-reduced-motion: reduce) {
+    .tile { transition: none; }
+    .tile.merged, .tile.spawned { animation: none; }
+  }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.82); z-index: 10;
+    display: none; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
+    padding: 60px;
+  }
+  .overlay.show { display: flex; }
+  .overlay h1 { font-size: 44px; font-weight: 800; text-align: center; }
+  .overlay p { font-size: 20px; color: #cbbfa9; text-align: center; }
+  .overlay button {
+    width: 280px; min-height: 96px; border: 0; border-radius: 20px; cursor: pointer;
+    font-size: 26px; font-weight: 800; font-family: inherit;
+  }
+  .btn-primary { background: #f5a314; color: #201a15; }
+  .btn-secondary { background: #2a241d; color: #f5f0e8; }
+</style>
+</head>
+<body>
+  <div id="scores">
+    <div class="score-box"><div class="score-label">Score</div><div class="score-value" id="score">0</div></div>
+    <div class="score-box right"><div class="score-label">Best</div><div class="score-value" id="best">0</div></div>
+  </div>
+  <div id="board"></div>
+
+  <div class="overlay" id="menu">
+    <h1>2048</h1>
+    <button class="btn-primary" id="menu-new">New game</button>
+    <button class="btn-secondary" id="menu-keep">Keep playing</button>
+  </div>
+  <div class="overlay" id="end">
+    <h1 id="end-title">Game over</h1>
+    <p id="end-text"></p>
+    <button class="btn-primary" id="end-new">New game</button>
+    <button class="btn-secondary" id="end-keep" style="display:none">Keep playing</button>
+  </div>
+
+<script>
+"use strict";
+// 2048 for Muse Charm — swipe to slide, long-press for the menu.
+// Board, score and best persist in localStorage.
+var COLORS = {
+  2:    ["#eee4da", "#5b4a36"], 4:    ["#ead09b", "#5b4a36"],
+  8:    ["#f2b179", "#ffffff"], 16:   ["#f59563", "#ffffff"],
+  32:   ["#f67c5f", "#ffffff"], 64:   ["#f65e3b", "#ffffff"],
+  128:  ["#f5d45c", "#5b4a00"], 256:  ["#f5a314", "#ffffff"],
+  512:  ["#c05a0c", "#ffffff"], 1024: ["#a31621", "#ffffff"],
+  2048: ["#201a15", "#f5c542"], 4096: ["#5b21b6", "#ffffff"],
+  8192: ["#9d174d", "#ffffff"]
+};
+var STEP = 24.7, SIZE = 23.5, OFF = 1.2; // 4 cells of 23.5% + 5 gaps of 1.2% = 100%
+
+var boardEl = document.getElementById("board");
+var scoreEl = document.getElementById("score");
+var bestEl = document.getElementById("best");
+
+// background cells
+for (var r = 0; r < 4; r++) for (var c = 0; c < 4; c++) {
+  var cell = document.createElement("div");
+  cell.className = "cell";
+  cell.style.left = (OFF + c * STEP) + "%";
+  cell.style.top = (OFF + r * STEP) + "%";
+  boardEl.appendChild(cell);
+}
+
+var tiles = [];       // {id, value, row, col, el, mergedFrom}
+var nextId = 1;
+var score = 0, best = 0, won = false, keepPlaying = false, over = false;
+var pendingTimer = null;
+
+function save() {
+  try {
+    localStorage.setItem("charm2048", JSON.stringify({
+      tiles: tiles.map(function (t) { return { v: t.value, r: t.row, c: t.col }; }),
+      score: score, best: best, won: won, keepPlaying: keepPlaying
+    }));
+  } catch (e) {}
+}
+function load() {
+  try {
+    var s = JSON.parse(localStorage.getItem("charm2048") || "null");
+    if (!s || !s.tiles || !s.tiles.length) return false;
+    score = s.score || 0; best = s.best || 0;
+    won = !!s.won; keepPlaying = !!s.keepPlaying;
+    s.tiles.forEach(function (t) { addTile(t.v, t.r, t.c, false); });
+    return true;
+  } catch (e) { return false; }
+}
+
+function fontSize(v) { return v < 100 ? 40 : v < 1000 ? 34 : v < 10000 ? 27 : 22; }
+function paint(t) {
+  var col = COLORS[t.value] || ["#201a15", "#f5c542"];
+  t.el.style.background = col[0];
+  t.el.style.color = col[1];
+  t.el.firstChild.textContent = t.value;
+  t.el.firstChild.style.fontSize = fontSize(t.value) + "px";
+}
+function place(t) {
+  t.el.style.transform = "translate(" + (OFF + t.col * STEP) / SIZE * 100 + "%," +
+                                     (OFF + t.row * STEP) / SIZE * 100 + "%)";
+}
+function addTile(value, row, col, spawned) {
+  var el = document.createElement("div");
+  el.className = "tile" + (spawned ? " spawned" : "");
+  el.style.left = "0"; el.style.top = "0";
+  var span = document.createElement("span");
+  el.appendChild(span);
+  var t = { id: nextId++, value: value, row: row, col: col, el: el };
+  paint(t); place(t);
+  boardEl.appendChild(el);
+  tiles.push(t);
+  return t;
+}
+function removeTile(t) {
+  if (t.el.parentNode) t.el.parentNode.removeChild(t.el);
+  tiles = tiles.filter(function (x) { return x !== t; });
+}
+function grid() {
+  var g = [[null,null,null,null],[null,null,null,null],[null,null,null,null],[null,null,null,null]];
+  tiles.forEach(function (t) { g[t.row][t.col] = t; });
+  return g;
+}
+function spawnRandom() {
+  var g = grid(), empty = [];
+  for (var r = 0; r < 4; r++) for (var c = 0; c < 4; c++) if (!g[r][c]) empty.push([r, c]);
+  if (!empty.length) return;
+  var pick = empty[Math.floor(Math.random() * empty.length)];
+  addTile(Math.random() < 0.9 ? 2 : 4, pick[0], pick[1], true);
+}
+function updateScores() {
+  if (score > best) best = score;
+  scoreEl.textContent = score;
+  bestEl.textContent = best;
+}
+function newGame() {
+  tiles.slice().forEach(removeTile);
+  score = 0; won = false; keepPlaying = false; over = false;
+  hideOverlays();
+  spawnRandom(); spawnRandom();
+  updateScores(); save();
+}
+
+// Finalize any in-flight slide instantly so fast swipes never wait.
+function flushPending() {
+  if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; finishMove(); }
+}
+var pendingMerges = null;
+function finishMove() {
+  if (!pendingMerges) return;
+  pendingMerges.forEach(function (m) {
+    removeTile(m.from);
+    m.into.value *= 2;
+    paint(m.into);
+    m.into.el.classList.remove("merged");
+    void m.into.el.offsetWidth;
+    m.into.el.classList.add("merged");
+    if (m.into.value === 2048) won = true;
+  });
+  pendingMerges = null;
+  spawnRandom();
+  updateScores(); save();
+  checkEnd();
+}
+
+function move(dir) { // 0 up, 1 right, 2 down, 3 left
+  if (over) return;
+  flushPending();
+  var g = grid(), moved = false, merges = [];
+  var rows = [0,1,2,3], cols = [0,1,2,3];
+  if (dir === 2) rows.reverse();
+  if (dir === 1) cols.reverse();
+  var dr = [-1,0,1,0][dir], dc = [0,1,0,-1][dir];
+  var mergedInto = {};
+  rows.forEach(function (r) {
+    cols.forEach(function (c) {
+      var t = g[r][c];
+      if (!t) return;
+      var nr = r, nc = c;
+      while (true) {
+        var tr = nr + dr, tc = nc + dc;
+        if (tr < 0 || tr > 3 || tc < 0 || tc > 3) break;
+        var occ = g[tr][tc];
+        if (!occ) { nr = tr; nc = tc; continue; }
+        if (occ.value === t.value && !mergedInto[occ.id]) {
+          nr = tr; nc = tc;
+          mergedInto[occ.id] = true;
+          merges.push({ from: t, into: occ });
+          score += t.value * 2;
+        }
+        break;
+      }
+      if (nr !== r || nc !== c) {
+        moved = true;
+        g[r][c] = null;
+        if (!merges.some(function (m) { return m.from === t; })) g[nr][nc] = t;
+        t.row = nr; t.col = nc;
+        t.el.style.zIndex = merges.some(function (m) { return m.from === t; }) ? 2 : 1;
+        place(t);
+      }
+    });
+  });
+  if (!moved) return;
+  pendingMerges = merges;
+  updateScores();
+  pendingTimer = setTimeout(function () { pendingTimer = null; finishMove(); }, 95);
+}
+
+function movesLeft() {
+  var g = grid();
+  for (var r = 0; r < 4; r++) for (var c = 0; c < 4; c++) {
+    if (!g[r][c]) return true;
+    if (c < 3 && g[r][c+1] && g[r][c+1].value === g[r][c].value) return true;
+    if (r < 3 && g[r+1][c] && g[r+1][c].value === g[r][c].value) return true;
+  }
+  return false;
+}
+function hideOverlays() {
+  document.getElementById("menu").classList.remove("show");
+  document.getElementById("end").classList.remove("show");
+}
+function checkEnd() {
+  if (won && !keepPlaying) {
+    document.getElementById("end-title").textContent = "2048!";
+    document.getElementById("end-text").textContent = "You made the 2048 tile. Score " + score + ".";
+    document.getElementById("end-keep").style.display = "";
+    document.getElementById("end").classList.add("show");
+    return;
+  }
+  if (!movesLeft()) {
+    over = true;
+    document.getElementById("end-title").textContent = "Game over";
+    document.getElementById("end-text").textContent = "Score " + score + " · Best " + best;
+    document.getElementById("end-keep").style.display = "none";
+    document.getElementById("end").classList.add("show");
+  }
+}
+
+// Input: swipe anywhere; long-press (600ms, no travel) opens the menu.
+var startX = 0, startY = 0, pressTimer = null, menuOpenedAt = 0;
+function clearPress() { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } }
+document.addEventListener("pointerdown", function (e) {
+  startX = e.clientX; startY = e.clientY;
+  clearPress();
+  if (document.querySelector(".overlay.show")) return;
+  pressTimer = setTimeout(function () {
+    pressTimer = null;
+    menuOpenedAt = Date.now();
+    document.getElementById("menu").classList.add("show");
+  }, 600);
+});
+document.addEventListener("pointermove", function (e) {
+  if (Math.abs(e.clientX - startX) > 16 || Math.abs(e.clientY - startY) > 16) clearPress();
+});
+document.addEventListener("pointerup", function (e) {
+  clearPress();
+  if (Date.now() - menuOpenedAt < 450) return; // swallow the release that opened the menu
+  if (document.querySelector(".overlay.show")) return;
+  var dx = e.clientX - startX, dy = e.clientY - startY;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 24) return;
+  if (Math.abs(dx) > Math.abs(dy)) move(dx > 0 ? 1 : 3);
+  else move(dy > 0 ? 2 : 0);
+});
+document.addEventListener("pointercancel", clearPress);
+document.addEventListener("keydown", function (e) {
+  var dirs = { ArrowUp: 0, ArrowRight: 1, ArrowDown: 2, ArrowLeft: 3 };
+  if (e.key in dirs) { e.preventDefault(); move(dirs[e.key]); }
+});
+document.getElementById("menu-new").addEventListener("click", newGame);
+document.getElementById("menu-keep").addEventListener("click", hideOverlays);
+document.getElementById("end-new").addEventListener("click", newGame);
+document.getElementById("end-keep").addEventListener("click", function () {
+  keepPlaying = true; hideOverlays(); save();
+});
+
+// Demo boards for screenshots: ?demo=1 mid-game, ?demo=2 high tiles, ?demo=3 menu.
+var demo = new URLSearchParams(location.search).get("demo");
+if (demo) {
+  var boards = {
+    "1": { score: 1240, best: 3892, tiles: [[2,0,0],[4,0,1],[8,0,2],[16,0,3],[4,1,0],[32,1,1],[64,1,2],[2,2,1],[128,2,2],[8,3,0],[256,3,3]] },
+    "2": { score: 18432, best: 18432, tiles: [[128,0,0],[256,0,1],[512,0,2],[1024,0,3],[64,1,0],[32,1,1],[16,1,2],[2048,1,3],[8,2,0],[4,2,1],[2,3,3]] },
+    "3": { score: 1240, best: 3892, tiles: [[2,0,0],[4,0,1],[8,0,2],[16,0,3],[4,1,0],[32,1,1],[64,1,2],[2,2,1],[128,2,2],[8,3,0],[256,3,3]] }
+  };
+  var d = boards[demo] || boards["1"];
+  score = d.score; best = d.best;
+  d.tiles.forEach(function (t) { addTile(t[0], t[1], t[2], false); });
+  updateScores();
+  if (demo === "3") document.getElementById("menu").classList.add("show");
+} else if (!load()) {
+  newGame();
+} else {
+  updateScores();
+  checkEnd();
+}
+</script>
+</body>
+</html>
